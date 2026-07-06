@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""
+upwork-portal-snap  <output.jpg>  [quality]
+
+Captures the whole screen on GNOME Wayland via the XDG Desktop Portal
+(org.freedesktop.portal.Screenshot) -- the one screenshot API GNOME actually
+allows -- converts it to JPEG at <output.jpg>, and prints "WIDTHxHEIGHT" on
+stdout. Used by the patched Upwork tracker to replace its broken Wayland
+capture path.
+
+Deps: python3-dbus-next (pip: dbus-next), python3-pil (Pillow).
+"""
+import asyncio
+import os
+import sys
+import time
+from urllib.parse import urlparse
+from urllib.request import url2pathname
+
+from dbus_next.aio import MessageBus
+from dbus_next import BusType, Variant
+from dbus_next.introspection import Node
+
+# Hand-written interface XML: dbus-next's strict introspection parser rejects
+# the portal's real introspection (a property named "power-saver-enabled").
+SS_XML = """
+<node><interface name="org.freedesktop.portal.Screenshot">
+  <method name="Screenshot">
+    <arg type="s" name="parent_window" direction="in"/>
+    <arg type="a{sv}" name="options" direction="in"/>
+    <arg type="o" name="handle" direction="out"/>
+  </method>
+</interface></node>"""
+
+REQ_XML = """
+<node><interface name="org.freedesktop.portal.Request">
+  <method name="Close"/>
+  <signal name="Response">
+    <arg type="u" name="response"/>
+    <arg type="a{sv}" name="results"/>
+  </signal>
+</interface></node>"""
+
+
+async def capture_uri(timeout=20.0):
+    bus = await MessageBus(bus_type=BusType.SESSION).connect()
+    obj = bus.get_proxy_object('org.freedesktop.portal.Desktop',
+                               '/org/freedesktop/portal/desktop', Node.parse(SS_XML))
+    ss = obj.get_interface('org.freedesktop.portal.Screenshot')
+
+    loop = asyncio.get_event_loop()
+    fut = loop.create_future()
+    sender = bus.unique_name[1:].replace('.', '_')
+    token = 'upw%d' % (time.time_ns() % 1_000_000_000)
+    req_path = '/org/freedesktop/portal/desktop/request/%s/%s' % (sender, token)
+    ro = bus.get_proxy_object('org.freedesktop.portal.Desktop', req_path, Node.parse(REQ_XML))
+    req = ro.get_interface('org.freedesktop.portal.Request')
+
+    def on_resp(code, results):
+        if not fut.done():
+            fut.set_result((code, results))
+    req.on_response(on_resp)
+
+    opts = {'interactive': Variant('b', False), 'handle_token': Variant('s', token)}
+    await ss.call_screenshot('', opts)
+    code, results = await asyncio.wait_for(fut, timeout=timeout)
+    bus.disconnect()
+    if code != 0 or 'uri' not in results:
+        raise RuntimeError('portal screenshot failed (code=%s)' % code)
+    return results['uri'].value
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.stderr.write('usage: upwork-portal-snap <output.jpg> [quality]\n')
+        return 2
+    out = sys.argv[1]
+    quality = int(sys.argv[2]) if len(sys.argv) > 2 else 75
+
+    uri = asyncio.run(capture_uri())
+    src = url2pathname(urlparse(uri).path)
+
+    from PIL import Image
+    im = Image.open(src).convert('RGB')
+    w, h = im.size
+    im.save(out, 'JPEG', quality=quality)
+
+    # don't let portal captures pile up in ~/Pictures
+    try:
+        if os.path.abspath(src) != os.path.abspath(out):
+            os.remove(src)
+    except OSError:
+        pass
+
+    sys.stdout.write('%dx%d' % (w, h))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001 - failure must be non-fatal for the tracker
+        sys.stderr.write('upwork-portal-snap error: %s\n' % e)
+        sys.exit(1)
