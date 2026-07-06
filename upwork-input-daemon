@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""
+upwork-input-daemon  <count-file>  [--test]
+
+Counts real keyboard presses and mouse-button clicks system-wide by reading the
+kernel evdev devices (/dev/input/event*), and writes the running cumulative
+totals as JSON {"kb": N, "mouse": M} to <count-file>.
+
+Why this exists: Upwork's built-in activity counter uses X11 XInput2. On a
+Wayland session that runs through XWayland, which only sees input delivered to
+legacy X11 apps -- everything you type into native-Wayland apps (modern Firefox,
+Chrome, GNOME Terminal, most Electron apps...) is invisible, so the tracker
+undercounts. This daemon reads at the KERNEL input layer, below X11/XWayland and
+below the Wayland compositor, so it sees ALL physical input. The patched Upwork
+tracker reads <count-file> and reports these accurate totals instead.
+
+Requires read access to /dev/input/event* -- i.e. membership of the 'input'
+group (install-patch.sh adds you; it takes effect after the next login/reboot).
+If it cannot open any device it exits WITHOUT writing the file, so the tracker
+transparently falls back to its original (undercounted) native counts.
+
+Lifetime: in normal mode it runs only while Upwork is running, then exits, so it
+never lingers as a background input reader once you close Upwork. --test ignores
+the Upwork check and exits after ~10 s (used by ./test-input-count.sh).
+
+Note: it counts PHYSICAL button presses. Touchpad tap-to-click is synthesized by
+libinput ABOVE the evdev layer, so a tap is not seen here as a click (a physical
+click is). All keystrokes are counted. Uses only the Python standard library.
+"""
+import fcntl
+import glob
+import json
+import os
+import select
+import signal
+import struct
+import sys
+import tempfile
+import time
+
+EV_KEY = 0x01
+# struct input_event { struct timeval time; __u16 type; __u16 code; __s32 value; }
+# timeval is two longs; on 64-bit this packs to 24 bytes.
+EVFMT = 'llHHi'
+EVSZ = struct.calcsize(EVFMT)
+
+KEY_MAX = 0x100   # keyboard keys (KEY_*) live below BTN_MISC (0x100)
+BTN_MIN = 0x110   # BTN_LEFT/RIGHT/MIDDLE/SIDE/EXTRA/FORWARD/BACK/TASK
+BTN_MAX = 0x117
+
+UPWORK_MARK = b'/opt/Upwork/upwork'
+
+
+def upwork_running():
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        try:
+            with open('/proc/%s/cmdline' % pid, 'rb') as f:
+                if UPWORK_MARK in f.read():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def open_new_devices(have):
+    """Open any /dev/input/event* not already open. Returns {fd: path}."""
+    opened = {}
+    for path in glob.glob('/dev/input/event*'):
+        if path in have.values():
+            continue
+        try:
+            opened[os.open(path, os.O_RDONLY | os.O_NONBLOCK)] = path
+        except OSError:
+            continue
+    return opened
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != '--test']
+    test = '--test' in sys.argv[1:]
+    # Prefer the per-user runtime dir (/run/user/<uid>, mode 0700) so the count
+    # file can never collide with another user's file in sticky /tmp.
+    tmp = os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()
+    cf = args[0] if args else os.path.join(tmp, 'upwork-input-count')
+
+    # Single instance only: a second spawn just exits.
+    lock = open(os.path.join(tmp, 'upwork-input-daemon.lock'), 'w')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0
+
+    # Seed totals from an existing count file so a daemon restart never makes the
+    # counters go backwards (which would corrupt the tracker's delta tracking).
+    kb = mouse = 0
+    try:
+        with open(cf) as f:
+            d = json.load(f)
+        kb, mouse = int(d.get('kb', 0)), int(d.get('mouse', 0))
+    except (OSError, ValueError, TypeError):
+        pass
+
+    fds = open_new_devices({})
+    if not fds:
+        # Not in the 'input' group yet. Leave no count file -> tracker falls back
+        # to its native counts rather than reporting a bogus zero.
+        return 0
+
+    running = [True]
+    signal.signal(signal.SIGTERM, lambda *_: running.__setitem__(0, False))
+    signal.signal(signal.SIGINT, lambda *_: running.__setitem__(0, False))
+
+    def write():
+        data = json.dumps({'kb': kb, 'mouse': mouse}).encode()
+        fd = os.open(cf + '.tmp', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.write(fd, data)
+        os.close(fd)
+        os.replace(cf + '.tmp', cf)
+
+    write()
+    start = last_write = last_check = time.time()
+    while running[0]:
+        try:
+            r, _, _ = select.select(list(fds), [], [], 1.0)
+        except (OSError, ValueError):
+            r = []
+        for fd in r:
+            try:
+                buf = os.read(fd, EVSZ * 64)
+            except OSError:  # device unplugged
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fds.pop(fd, None)
+                continue
+            for off in range(0, len(buf) - EVSZ + 1, EVSZ):
+                _, _, etype, code, value = struct.unpack(EVFMT, buf[off:off + EVSZ])
+                if etype == EV_KEY and value == 1:  # key/button DOWN only
+                    if code < KEY_MAX:
+                        kb += 1
+                    elif BTN_MIN <= code <= BTN_MAX:
+                        mouse += 1
+
+        now = time.time()
+        if r or now - last_write >= 1.0:  # heartbeat keeps mtime fresh
+            write()
+            last_write = now
+        if now - last_check >= 5.0:
+            fds.update(open_new_devices(fds))   # pick up hotplugged devices
+            last_check = now
+            if test:
+                if now - start >= 10.0:
+                    break
+            elif not upwork_running():
+                break
+
+    try:
+        write()
+    except OSError:
+        pass
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001 - must never take the tracker down
+        sys.stderr.write('upwork-input-daemon error: %s\n' % e)
+        sys.exit(1)

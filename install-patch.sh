@@ -16,6 +16,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ASAR="/opt/Upwork/resources/app.asar"
 ORIG="${ASAR}.orig"
 HELPER_DST="/opt/Upwork/upwork-portal-snap"
+DAEMON_DST="/opt/Upwork/upwork-input-daemon"
 
 [ -f "$ASAR" ] || { echo "Not found: $ASAR (is Upwork installed in /opt/Upwork?)" >&2; exit 1; }
 
@@ -86,22 +87,45 @@ fi
 BUILD="$(sudo -u "$RU" -H mktemp --tmpdir upwork-patched-XXXXXX.asar)"
 trap 'rm -f "$BUILD"' EXIT
 echo "Building patched app.asar..."
-sudo -u "$RU" -H node "$DIR/do-patch.js" "$ORIG" "$BUILD" "$HELPER_DST"
+sudo -u "$RU" -H node "$DIR/do-patch.js" "$ORIG" "$BUILD" "$HELPER_DST" "$DAEMON_DST"
 
-# 5. Install helper + patched asar.
+# 5. Install helpers + patched asar.
 install -m 0755 "$DIR/upwork-portal-snap" "$HELPER_DST"
+install -m 0755 "$DIR/upwork-input-daemon" "$DAEMON_DST"
 install -m 0644 "$BUILD" "$ASAR"
+
+# 6. Accurate keystroke/click counts need to read the kernel input devices
+#    (/dev/input/event*). Grant that by adding you to the 'input' group. This
+#    takes effect on your NEXT login (or reboot); until then the tracker simply
+#    falls back to its old (undercounted) counts -- nothing breaks.
+NEED_RELOGIN=0
+if id -nG "$RU" | tr ' ' '\n' | grep -qx input; then
+    echo "User '$RU' is already in the 'input' group."
+else
+    usermod -aG input "$RU"
+    NEED_RELOGIN=1
+    echo "Added '$RU' to the 'input' group (needed to count keys/clicks)."
+fi
 
 echo
 echo "============================================================"
-echo " Done. Upwork now captures real screenshots on Wayland."
+echo " Done. Upwork now captures real screenshots AND counts your"
+echo " real keystrokes/mouse clicks on Wayland."
 echo
+if [ "$NEED_RELOGIN" -eq 1 ]; then
+echo " >> IMPORTANT: LOG OUT AND BACK IN (or reboot) ONCE now. <<"
+echo "    The accurate keystroke/click counter needs the new"
+echo "    'input' group membership, which only applies to a fresh"
+echo "    login. Screenshots already work without it."
+echo
+fi
 echo " Launch Upwork NORMALLY (app menu, or just: upwork) -- no"
 echo " launcher script or env tricks needed anymore."
 echo
 echo " Start tracking time on an hourly contract, then check your"
-echo " Work Diary. To preview what will be captured, run:"
-echo "     ./upwork-portal-snap /tmp/preview.jpg && xdg-open /tmp/preview.jpg"
+echo " Work Diary. To preview/test what will be captured:"
+echo "     ./test-screenshots.sh      # screenshots"
+echo "     ./test-input-count.sh      # keystroke/click counting"
 echo
 echo " To undo:  sudo ./uninstall-patch.sh"
 echo " NOTE: Upwork app UPDATES overwrite /opt/Upwork -- just re-run"
