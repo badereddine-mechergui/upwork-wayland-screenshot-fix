@@ -23,9 +23,12 @@ Lifetime: in normal mode it runs only while Upwork is running, then exits, so it
 never lingers as a background input reader once you close Upwork. --test ignores
 the Upwork check and exits after ~10 s (used by ./test-input-count.sh).
 
-Note: it counts PHYSICAL button presses. Touchpad tap-to-click is synthesized by
-libinput ABOVE the evdev layer, so a tap is not seen here as a click (a physical
-click is). All keystrokes are counted. Uses only the Python standard library.
+Touchpad tap-to-click is synthesized by libinput ABOVE the evdev layer, so a
+tap never produces a BTN_LEFT event. To still count it, the daemon runs a small
+tap detector per touchpad: a touch (BTN_TOUCH down->up) that lasts under
+TAP_MAX_S and moves less than TAP_MAX_MM, with no physical button pressed
+meanwhile, is counted as one click. One/two/three-finger taps all count as one.
+All keystrokes are counted. Uses only the Python standard library.
 """
 import fcntl
 import glob
@@ -39,6 +42,8 @@ import tempfile
 import time
 
 EV_KEY = 0x01
+EV_ABS = 0x03
+ABS_X, ABS_Y = 0x00, 0x01
 # struct input_event { struct timeval time; __u16 type; __u16 code; __s32 value; }
 # timeval is two longs; on 64-bit this packs to 24 bytes.
 EVFMT = 'llHHi'
@@ -47,6 +52,75 @@ EVSZ = struct.calcsize(EVFMT)
 KEY_MAX = 0x100   # keyboard keys (KEY_*) live below BTN_MISC (0x100)
 BTN_MIN = 0x110   # BTN_LEFT/RIGHT/MIDDLE/SIDE/EXTRA/FORWARD/BACK/TASK
 BTN_MAX = 0x117
+BTN_TOUCH = 0x14a
+
+# Tap-to-click detection (mirrors libinput's defaults closely enough).
+TAP_MAX_S = 0.30      # touch must end within this time
+TAP_MAX_MM = 3.0      # ...and move less than this (needs device resolution)
+TAP_MAX_UNITS = 40    # fallback motion threshold when resolution is unknown
+
+
+def abs_resolution(fd, axis):
+    """units-per-mm for an ABS axis via EVIOCGABS, or 0 if unavailable."""
+    buf = bytearray(24)
+    try:
+        fcntl.ioctl(fd, 0x80000000 | (24 << 16) | (ord('E') << 8) | (0x40 + axis), buf)
+    except OSError:
+        return 0
+    return struct.unpack('6i', buf)[5]
+
+
+class TapDetector:
+    """Per-device state machine turning short, still touches into clicks."""
+
+    def __init__(self, fd=None):
+        res = abs_resolution(fd, ABS_X) if fd is not None else 0
+        self.max_units = TAP_MAX_MM * res if res > 0 else TAP_MAX_UNITS
+        self.x = self.y = None
+        self.reset()
+
+    def reset(self):
+        self.down_t = None
+        self.x0 = self.y0 = None
+        self.moved = False
+        self.button = False
+
+    def feed(self, t, etype, code, value):
+        """Feed one event; return True when a tap (click) completed."""
+        if etype == EV_ABS:
+            if code == ABS_X:
+                self.x = value
+            elif code == ABS_Y:
+                self.y = value
+            else:
+                return False
+            if self.down_t is not None and not self.moved and self.x is not None and self.y is not None:
+                if self.x0 is None:
+                    self.x0, self.y0 = self.x, self.y
+                elif abs(self.x - self.x0) > self.max_units or abs(self.y - self.y0) > self.max_units:
+                    self.moved = True
+            return False
+        if etype != EV_KEY:
+            return False
+        if BTN_MIN <= code <= BTN_MAX:
+            if value == 1:
+                self.button = True   # physical click: counted via BTN_*, not here
+            return False
+        if code != BTN_TOUCH:
+            return False
+        if value == 1:
+            self.reset()
+            self.down_t = t
+            # position may arrive after BTN_TOUCH in the same frame; if it
+            # arrived before, use it as the origin now.
+            if self.x is not None and self.y is not None:
+                self.x0, self.y0 = self.x, self.y
+            return False
+        if value == 0 and self.down_t is not None:
+            tap = (t - self.down_t) <= TAP_MAX_S and not self.moved and not self.button
+            self.reset()
+            return tap
+        return False
 
 UPWORK_MARK = b'/opt/Upwork/upwork'
 
@@ -64,16 +138,30 @@ def upwork_running():
     return False
 
 
-def open_new_devices(have):
-    """Open any /dev/input/event* not already open. Returns {fd: path}."""
+def supports_touch(fd):
+    """True if the device reports BTN_TOUCH (i.e. it is a touchpad/touchscreen)."""
+    buf = bytearray(96)
+    try:  # EVIOCGBIT(EV_KEY, 96)
+        fcntl.ioctl(fd, 0x80000000 | (96 << 16) | (ord('E') << 8) | (0x20 + EV_KEY), buf)
+    except OSError:
+        return False
+    return bool(buf[BTN_TOUCH >> 3] >> (BTN_TOUCH & 7) & 1)
+
+
+def open_new_devices(have, taps):
+    """Open any /dev/input/event* not already open. Returns {fd: path}.
+    Registers a TapDetector in `taps` for every touch-capable device."""
     opened = {}
     for path in glob.glob('/dev/input/event*'):
         if path in have.values():
             continue
         try:
-            opened[os.open(path, os.O_RDONLY | os.O_NONBLOCK)] = path
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         except OSError:
             continue
+        opened[fd] = path
+        if supports_touch(fd):
+            taps[fd] = TapDetector(fd)
     return opened
 
 
@@ -102,7 +190,8 @@ def main():
     except (OSError, ValueError, TypeError):
         pass
 
-    fds = open_new_devices({})
+    taps = {}
+    fds = open_new_devices({}, taps)
     if not fds:
         # Not in the 'input' group yet. Leave no count file -> tracker falls back
         # to its native counts rather than reporting a bogus zero.
@@ -135,21 +224,25 @@ def main():
                 except OSError:
                     pass
                 fds.pop(fd, None)
+                taps.pop(fd, None)
                 continue
+            tap = taps.get(fd)
             for off in range(0, len(buf) - EVSZ + 1, EVSZ):
-                _, _, etype, code, value = struct.unpack(EVFMT, buf[off:off + EVSZ])
+                sec, usec, etype, code, value = struct.unpack(EVFMT, buf[off:off + EVSZ])
                 if etype == EV_KEY and value == 1:  # key/button DOWN only
                     if code < KEY_MAX:
                         kb += 1
                     elif BTN_MIN <= code <= BTN_MAX:
                         mouse += 1
+                if tap is not None and tap.feed(sec + usec / 1e6, etype, code, value):
+                    mouse += 1   # tap-to-click on a touchpad
 
         now = time.time()
         if r or now - last_write >= 1.0:  # heartbeat keeps mtime fresh
             write()
             last_write = now
         if now - last_check >= 5.0:
-            fds.update(open_new_devices(fds))   # pick up hotplugged devices
+            fds.update(open_new_devices(fds, taps))   # pick up hotplugged devices
             last_check = now
             if test:
                 if now - start >= 10.0:

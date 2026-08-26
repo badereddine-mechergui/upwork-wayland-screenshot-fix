@@ -1,2 +1,4 @@
 node_modules/
 __pycache__/
+fix: count touchpad tap-to-click as mouse activity
+CLAUDE.md

@@ -175,7 +175,7 @@ current version, so re-running after an update is safe.
 | `expected exactly 1 match ... found 0` | Your Upwork version differs from the one this patch targets. Upwork's internal code changed; the patch line in `do-patch.js` needs updating for your version. |
 | `test-screenshots.sh` reports black / not real | The portal capture isn't working in your session — confirm you are on **GNOME Wayland** (not X11 or another desktop). |
 | Keystroke/click counts still low, or `test-input-count.sh` can't read `/dev/input` | You haven't logged out/in since installing, so the new `input` group membership isn't active yet. Log out and back in (or reboot), then re-check with `./test-input-count.sh`. Confirm membership: `id -nG \| tr ' ' '\n' \| grep -x input`. |
-| Mouse clicks low but keystrokes fine, on a laptop | You're using touchpad **tap-to-click**, which isn't visible at the kernel evdev layer. Use a physical click (press the pad/button) or an external mouse. |
+| Mouse clicks low but keystrokes fine, on a laptop | Touchpad **tap-to-click** is synthesized above the kernel layer, so the daemon detects taps itself (short, still touch = one click). If taps are still missed, make sure you're running the current `upwork-input-daemon` (re-run `sudo ./install-patch.sh`) and verify with `./test-input-count.sh` while tapping. |
 | Screenshot not in Work Diary yet | The current 10-minute segment hasn't closed/synced. Track continuously (don't restart Upwork mid-segment), wait a few minutes, and hard-refresh the diary. |
 | “Upwork is running” | Quit Upwork completely from the tray icon, then re-run the installer. |
 | Node.js / npm not found | Install them first: `sudo apt install nodejs npm`, then re-run the installer. |
