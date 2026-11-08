@@ -51,6 +51,15 @@ fi
 
 # 2b. Node.js repacks the asar. Make sure it and this repo's @electron/asar dep
 #     are present -- auto-running 'npm install' if the module is missing.
+#     sudo's secure_path hides per-user Node installs (nvm, fnm, volta...), so
+#     if root can't see node, ask the invoking user's interactive shell for it.
+if ! command -v node >/dev/null 2>&1; then
+    USER_NODE="$(sudo -u "$RU" -H bash -ic 'command -v node' 2>/dev/null | tail -n1 || true)"
+    if [ -n "$USER_NODE" ] && [ -x "$USER_NODE" ]; then
+        PATH="$(dirname "$USER_NODE"):$PATH"
+        export PATH
+    fi
+fi
 if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
     echo "Node.js and npm are required to repack app.asar." >&2
     echo "Install them, then re-run:  sudo apt install nodejs npm" >&2
@@ -58,7 +67,7 @@ if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
 fi
 if [ ! -d "$DIR/node_modules/@electron/asar" ]; then
     echo "Installing Node dependency (@electron/asar)..."
-    if ! sudo -u "$RU" -H npm --prefix "$DIR" install >/dev/null 2>&1; then
+    if ! sudo -u "$RU" -H env PATH="$PATH" npm --prefix "$DIR" install >/dev/null 2>&1; then
         echo "'npm install' failed. Run it manually in $DIR, then re-run this script." >&2
         exit 1
     fi
@@ -87,7 +96,7 @@ fi
 BUILD="$(sudo -u "$RU" -H mktemp --tmpdir upwork-patched-XXXXXX.asar)"
 trap 'rm -f "$BUILD"' EXIT
 echo "Building patched app.asar..."
-sudo -u "$RU" -H node "$DIR/do-patch.js" "$ORIG" "$BUILD" "$HELPER_DST" "$DAEMON_DST"
+sudo -u "$RU" -H env PATH="$PATH" node "$DIR/do-patch.js" "$ORIG" "$BUILD" "$HELPER_DST" "$DAEMON_DST"
 
 # 5. Install helpers + patched asar.
 install -m 0755 "$DIR/upwork-portal-snap" "$HELPER_DST"

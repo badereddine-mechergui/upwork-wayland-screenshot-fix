@@ -50,8 +50,14 @@ const NEW_SNAP = 'if(this.c.utaNative.isWayland())return J.screenSnap=' + SNAP
 
 // ---- Patch 2: the keyboard/mouse activity counter -------------------------
 
-// The exact minified UTANative.getInputInfo() wrapper:
-const OLD_INPUT = 'getInputInfo(){const L=Je.default.getInputInfo();return(0,Q.default)("number"==typeof L.keyboardActivity),(0,Q.default)("number"==typeof L.mouseActivity),(0,Q.default)(null!=L.last&&"object"==typeof L.last&&!1===Array.isArray(L.last)),Xe.debug("UTANative.getInputInfo",L),L}';
+// The exact minified UTANative.getInputInfo() wrapper. Its minified identifiers
+// (native module, assert, logger) differ between 5.8.0 builds, so we list each
+// known build; exactly one variant must match exactly once (see applyInput).
+const INPUT_IDS = [
+  { mod: 'Je', as: 'Q', log: 'Xe' },  // 5.8.0.35
+  { mod: 'Qe', as: 'Z', log: 'Je' },  // 5.8.0 (later build)
+];
+const oldInput = (v) => 'getInputInfo(){const L=' + v.mod + '.default.getInputInfo();return(0,' + v.as + '.default)("number"==typeof L.keyboardActivity),(0,' + v.as + '.default)("number"==typeof L.mouseActivity),(0,' + v.as + '.default)(null!=L.last&&"object"==typeof L.last&&!1===Array.isArray(L.last)),' + v.log + '.debug("UTANative.getInputInfo",L),L}';
 
 // Merge kernel-level counts from the evdev daemon into L. Spawns the daemon on
 // demand (detached, single-instance) when its count file is missing or stale.
@@ -73,10 +79,10 @@ const MERGE = '(function(){try{'
   + 'L.keyboardActivity=s.ak;L.mouseActivity=s.am;'
   + '}catch(e){}})()';
 
-const NEW_INPUT = 'getInputInfo(){const L=Je.default.getInputInfo();'
-  + '(0,Q.default)("number"==typeof L.keyboardActivity),(0,Q.default)("number"==typeof L.mouseActivity),(0,Q.default)(null!=L.last&&"object"==typeof L.last&&!1===Array.isArray(L.last));'
+const newInput = (v) => 'getInputInfo(){const L=' + v.mod + '.default.getInputInfo();'
+  + '(0,' + v.as + '.default)("number"==typeof L.keyboardActivity),(0,' + v.as + '.default)("number"==typeof L.mouseActivity),(0,' + v.as + '.default)(null!=L.last&&"object"==typeof L.last&&!1===Array.isArray(L.last));'
   + MERGE + ';'
-  + 'return Xe.debug("UTANative.getInputInfo",L),L}';
+  + 'return ' + v.log + '.debug("UTANative.getInputInfo",L),L}';
 
 // ---- Apply ----------------------------------------------------------------
 
@@ -88,6 +94,17 @@ function applyOne(code, label, oldStr, newStr) {
     process.exit(4);
   }
   return code.replace(oldStr, newStr);
+}
+
+// Exactly one known variant must be present (each still matched exactly once).
+function applyInput(code) {
+  const hits = INPUT_IDS.filter((v) => code.split(oldInput(v)).length - 1 > 0);
+  if (hits.length !== 1) {
+    console.error('ERROR: expected exactly 1 known getInputInfo variant, found ' + hits.length
+      + '. Upwork version changed; patch needs updating.');
+    process.exit(4);
+  }
+  return applyOne(code, 'getInputInfo activity counter', oldInput(hits[0]), newInput(hits[0]));
 }
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'upw-asar-'));
@@ -102,7 +119,7 @@ try {
   }
 
   code = applyOne(code, 'Wayland screenshot gate', OLD_SNAP, NEW_SNAP);
-  code = applyOne(code, 'getInputInfo activity counter', OLD_INPUT, NEW_INPUT);
+  code = applyInput(code);
   fs.writeFileSync(mainPath, code);
 
   asar.createPackage(tmp, DEST).then(() => {

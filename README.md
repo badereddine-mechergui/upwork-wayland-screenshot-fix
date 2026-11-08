@@ -27,7 +27,8 @@ what Upwork's tracker is meant to record — and it is fully reversible.
 
 > **Status:** Verified working end-to-end on Ubuntu 26.04 (GNOME Wayland) with
 > Upwork **5.8.0.35** — screenshots captured and uploaded, and keystroke/click
-> counts accurate in the Work Diary.
+> counts accurate in the Work Diary. A later 5.8.0 build (different minified
+> identifiers) is also recognized by `do-patch.js`.
 
 ---
 
@@ -186,7 +187,7 @@ not in `/opt/Upwork`, so a fresh OS loses it even if Upwork is still patched.
 | Mouse clicks low but keystrokes fine, on a laptop | Touchpad **tap-to-click** is synthesized above the kernel layer, so the daemon detects taps itself (short, still touch = one click). If taps are still missed, make sure you're running the current `upwork-input-daemon` (re-run `sudo ./install-patch.sh`) and verify with `./test-input-count.sh` while tapping. |
 | Screenshot not in Work Diary yet | The current 10-minute segment hasn't closed/synced. Track continuously (don't restart Upwork mid-segment), wait a few minutes, and hard-refresh the diary. |
 | “Upwork is running” | Quit Upwork completely from the tray icon, then re-run the installer. |
-| Node.js / npm not found | Install them first: `sudo apt install nodejs npm`, then re-run the installer. |
+| Node.js / npm not found | Install them first: `sudo apt install nodejs npm`, then re-run the installer. A per-user Node (nvm, fnm, volta) is found automatically via your interactive shell even though `sudo` hides it. |
 
 If capture ever fails at runtime (missing dependency, portal hiccup), Upwork
 falls back to its original placeholder rather than crashing.
