@@ -107,6 +107,24 @@ else
     echo "Added '$RU' to the 'input' group (needed to count keys/clicks)."
 fi
 
+# 7. GNOME's portal only allows a NON-interactive screenshot for apps granted
+#    it in the user's portal permission store (~/.local/share/flatpak/db).
+#    Upwork launched from the app menu has app id 'upwork' (upwork.desktop).
+#    Without this grant the helper is refused and Upwork falls back to the gray
+#    placeholder. It lives in $HOME, so a reinstalled OS loses it -- (re)grant.
+RU_UID="$(id -u "$RU")"
+if sudo -u "$RU" -H env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$RU_UID/bus" \
+     gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore \
+     --object-path /org/freedesktop/impl/portal/PermissionStore \
+     --method org.freedesktop.impl.portal.PermissionStore.SetPermission \
+     screenshot true screenshot upwork "['yes']" >/dev/null 2>&1; then
+    echo "Granted Upwork permission to take screenshots (portal permission store)."
+else
+    echo "WARNING: could not grant the screenshot permission (no desktop session?)." >&2
+    echo "  Run this once from your logged-in desktop session (no sudo):" >&2
+    echo "    gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore --object-path /org/freedesktop/impl/portal/PermissionStore --method org.freedesktop.impl.portal.PermissionStore.SetPermission screenshot true screenshot upwork \"['yes']\"" >&2
+fi
+
 echo
 echo "============================================================"
 echo " Done. Upwork now captures real screenshots AND counts your"

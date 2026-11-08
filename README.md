@@ -151,7 +151,8 @@ grep -c 'upwork-snap-' /opt/Upwork/resources/app.asar
 sudo ./uninstall-patch.sh
 ```
 
-This restores the original, unmodified `app.asar` from the backup.
+This restores the original, unmodified `app.asar` from the backup and revokes
+Upwork's portal screenshot permission.
 
 ## Keeping it working (Upwork updates)
 
@@ -168,11 +169,18 @@ sudo ./install-patch.sh
 The installer keeps a pristine `app.asar.orig` backup and always patches the
 current version, so re-running after an update is safe.
 
+**Reinstalled your OS (or wiped your home folder)?** Re-run the installer too.
+Besides patching, it grants Upwork (app id `upwork`) permission to take
+screenshots in GNOME's portal permission store
+(`~/.local/share/flatpak/db/screenshot`). That grant lives in your home folder,
+not in `/opt/Upwork`, so a fresh OS loses it even if Upwork is still patched.
+
 ## Troubleshooting
 
 | Symptom | Cause & fix |
 |---|---|
 | `expected exactly 1 match ... found 0` | Your Upwork version differs from the one this patch targets. Upwork's internal code changed; the patch line in `do-patch.js` needs updating for your version. |
+| Work Diary shows the **gray placeholder** (640×480) even though `test-screenshots.sh` reports ✅ | GNOME refused Upwork's screenshot request because app id `upwork` has no permission in the portal permission store (common after reinstalling the OS: the grant lives in your home folder). The test passes because your terminal app has its own grant. Re-run `sudo ./install-patch.sh`, or grant it directly from your desktop session: `gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore --object-path /org/freedesktop/impl/portal/PermissionStore --method org.freedesktop.impl.portal.PermissionStore.SetPermission screenshot true screenshot upwork "['yes']"`. No Upwork restart needed. |
 | `test-screenshots.sh` reports black / not real | The portal capture isn't working in your session — confirm you are on **GNOME Wayland** (not X11 or another desktop). |
 | Keystroke/click counts still low, or `test-input-count.sh` can't read `/dev/input` | You haven't logged out/in since installing, so the new `input` group membership isn't active yet. Log out and back in (or reboot), then re-check with `./test-input-count.sh`. Confirm membership: `id -nG \| tr ' ' '\n' \| grep -x input`. |
 | Mouse clicks low but keystrokes fine, on a laptop | Touchpad **tap-to-click** is synthesized above the kernel layer, so the daemon detects taps itself (short, still touch = one click). If taps are still missed, make sure you're running the current `upwork-input-daemon` (re-run `sudo ./install-patch.sh`) and verify with `./test-input-count.sh` while tapping. |
@@ -211,7 +219,7 @@ falls back to its original placeholder rather than crashing.
 
 | File | Purpose |
 |---|---|
-| `install-patch.sh` | Installs dependencies, backs up, adds you to `input`, and applies both patches (run with `sudo`) |
+| `install-patch.sh` | Installs dependencies, backs up, adds you to `input`, grants Upwork the portal screenshot permission, and applies both patches (run with `sudo`) |
 | `uninstall-patch.sh` | Restores the original `app.asar` and removes the helpers (run with `sudo`) |
 | `do-patch.js` | Repacks `app.asar` with the screenshot + activity-count patches |
 | `upwork-portal-snap` | Captures the screen via the GNOME Screenshot portal → JPEG |
